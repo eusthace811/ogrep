@@ -328,8 +328,13 @@ fn cli_paths_refresh_acknowledges_a_generation_and_its_save_survives_restart() {
         assert_eq!(search_count(&root, &index, "gone_marker"), 0, "{mode}");
 
         drop(server);
+        let offline = status_json(&root, &index);
+        assert_eq!(offline["server_running"], false, "{mode}: {offline}");
+        assert_eq!(offline["saved_generation"], 412, "{mode}: {offline}");
+        assert_eq!(offline["num_files"], 1, "{mode}: {offline}");
         let _restarted = start(&root, &index, mode);
         let status = status_json(&root, &index);
+        assert_eq!(status["server_running"], true, "{mode}: {status}");
         assert_eq!(status["saved_generation"], 412, "{mode}: {status}");
         assert_eq!(status["applied_generation"], 412, "{mode}: {status}");
         // The restarted server takes paths once its ignore matcher is ready.

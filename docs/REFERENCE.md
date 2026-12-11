@@ -363,6 +363,9 @@ ogrep refresh . --paths-from changed.txt --generation 412 --save --json
 ogrep status . --json              # includes applied_generation and saved_generation
 ```
 
+`status --json` sets `server_running`. With no server running it reports the
+on-disk index, and `saved_generation` is the generation it was last saved at.
+
 `--paths-from` reads root-relative paths, one per line. Each can be added,
 changed or deleted. `--generation` numbers the change. The command exits 0
 only after the server has applied every path and acknowledged that generation.

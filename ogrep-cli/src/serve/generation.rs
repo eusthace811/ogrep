@@ -17,19 +17,23 @@ pub(super) struct Generations {
     saved: AtomicU64,
 }
 
+/// The generation the on-disk index in `index_dir` holds. A missing or
+/// unreadable record reads as 0, so the writer re-sends every generation it has.
+pub(crate) fn saved_on_disk(index_dir: &Path) -> u64 {
+    match std::fs::read(index_dir.join(FILE_NAME)) {
+        Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)
+            .map(|saved| saved.saved_generation)
+            .unwrap_or_else(|error| {
+                eprintln!("[trace] warning: ignoring unreadable {FILE_NAME}: {error}");
+                0
+            }),
+        Err(_) => 0,
+    }
+}
+
 impl Generations {
-    /// A missing or unreadable record reads as 0, so the writer re-sends every
-    /// generation it has.
     pub(super) fn load(index_dir: &Path) -> Self {
-        let saved = match std::fs::read(index_dir.join(FILE_NAME)) {
-            Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)
-                .map(|saved| saved.saved_generation)
-                .unwrap_or_else(|error| {
-                    eprintln!("[trace] warning: ignoring unreadable {FILE_NAME}: {error}");
-                    0
-                }),
-            Err(_) => 0,
-        };
+        let saved = saved_on_disk(index_dir);
         Self {
             applied: AtomicU64::new(saved),
             saved: AtomicU64::new(saved),

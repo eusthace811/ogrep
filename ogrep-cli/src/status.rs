@@ -23,11 +23,25 @@ pub fn run(root: &Path, index_path: Option<&Path>, json: bool) -> Result<()> {
         .filter(|info| crate::search::serves(info, &index_dir, &root))
         .and_then(|info| Some((query_server_status(&info).ok()?, info)));
     if json {
-        // Generations and readiness come only from a live server.
-        let Some(((_, raw), _)) = server else {
-            anyhow::bail!("no running server for {}", root.display());
-        };
-        println!("{raw}");
+        if let Some(((_, mut status), _)) = server {
+            status["server_running"] = true.into();
+            println!("{status}");
+        } else {
+            // What the on-disk index holds, as the text report shows it.
+            let saved = crate::serve::generation::saved_on_disk(&index_dir);
+            let meta = IndexMeta::load(&index_dir).ok();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "server_running": false,
+                    "index_found": meta.is_some(),
+                    "num_files": meta.as_ref().map(|m| m.num_files),
+                    "num_trigrams": meta.as_ref().map(|m| m.num_trigrams),
+                    "saved_generation": saved,
+                    "applied_generation": saved,
+                })
+            );
+        }
         return Ok(());
     }
     if let Some(((status, _), info)) = server {

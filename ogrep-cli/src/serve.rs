@@ -28,7 +28,7 @@ use ogrep_core::query;
 use ogrep_core::rooted::open_within_root;
 
 #[path = "serve/generation.rs"]
-mod generation;
+pub(crate) mod generation;
 mod index_cleanup;
 #[path = "serve/manual_refresh.rs"]
 mod manual_refresh;
