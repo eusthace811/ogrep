@@ -27,6 +27,8 @@ use ogrep_core::query;
 
 use ogrep_core::rooted::open_within_root;
 
+#[path = "serve/generation.rs"]
+mod generation;
 mod index_cleanup;
 #[path = "serve/manual_refresh.rs"]
 mod manual_refresh;
@@ -578,6 +580,7 @@ struct ServerState {
     connections: Arc<crate::admission::Gate>,
     searches: Arc<crate::admission::Gate>,
     manual_refresh: manual_refresh::Control,
+    generations: generation::Generations,
     index: RwLock<HybridIndex>,
     /// Read under the index lock so visibility and content change together at
     /// publication. Native events update it using metadata they already read.
@@ -1029,6 +1032,7 @@ pub fn run(root: &Path, index_path: Option<&Path>, options: ServeOptions<'_>) ->
         connections: crate::admission::Gate::new(MAX_CONNECTIONS, 0),
         searches: crate::admission::Gate::new(search_concurrency, MAX_QUEUED_SEARCHES),
         manual_refresh: manual_refresh::Control::default(),
+        generations: generation::Generations::load(&index_dir),
         index: RwLock::new(hybrid),
         visibility: RwLock::new(discovery.visibility),
         hidden_complete: std::sync::atomic::AtomicBool::new(discovery.hidden_complete),
@@ -1050,9 +1054,9 @@ pub fn run(root: &Path, index_path: Option<&Path>, options: ServeOptions<'_>) ->
         watcher_active: std::sync::atomic::AtomicBool::new(false),
         indexing: std::sync::atomic::AtomicBool::new(needs_build),
         flushing: std::sync::atomic::AtomicBool::new(false),
-        // Only meaningful when the watcher runs with gitignore filtering
-        // enabled; otherwise there is no matcher to wait for.
-        gitignore_pending: std::sync::atomic::AtomicBool::new(!no_watch && !no_ignore),
+        // Without ignore rules there is no matcher to wait for. Armed under
+        // --no-watch too: a `refresh` with `paths` waits on it.
+        gitignore_pending: std::sync::atomic::AtomicBool::new(!no_ignore),
         ignore_rules_dirty: std::sync::atomic::AtomicBool::new(false),
         ignore_refresh_scheduled: std::sync::atomic::AtomicBool::new(false),
         tracked_membership: Mutex::new(None),
@@ -2741,6 +2745,8 @@ fn handle_status(id: Option<serde_json::Value>, state: &ServerState) -> String {
         "connection_admission": state.connections.status(),
         "max_request_bytes": MAX_REQUEST_BYTES,
         "manual_refresh": state.manual_refresh.status(),
+        "applied_generation": state.generations.applied(),
+        "saved_generation": state.generations.saved(),
         "num_trigrams": index.num_trigrams(),
         "cache_size": cache.len(),
         "cache_capacity": CACHE_CAPACITY,
@@ -5141,14 +5147,16 @@ fn has_indexed_descendant(state: &ServerState, relative: &str) -> bool {
 }
 
 fn handle_fs_event(state: &Arc<ServerState>, root: &Path, event: &Event) {
+    // The poller owns freshness once it runs; a straggling watcher event is
+    // dropped. An explicit `refresh` with `paths` still applies its paths.
+    if state.refresh.polling.load(Ordering::SeqCst) {
+        return;
+    }
     handle_fs_event_with(state, root, event, true);
 }
 
 /// [`handle_fs_event`], setting changes under `.git` aside when `defer_git`.
 fn handle_fs_event_with(state: &Arc<ServerState>, root: &Path, event: &Event, defer_git: bool) {
-    if state.refresh.polling.load(Ordering::SeqCst) {
-        return;
-    }
     if !event_changes_index(&event.kind) {
         return;
     }
@@ -5169,16 +5177,7 @@ fn handle_fs_event_with(state: &Arc<ServerState>, root: &Path, event: &Event, de
     // rules hide it, precisely so this lookup has an event to run against. For a
     // target outside the root none arrives and the periodic reconcile remains
     // the backstop.
-    let ignore_rules_changed = !state.no_ignore && {
-        let stamps = state.ignore_source_stamps.read().unwrap();
-        event.paths.iter().any(|path| {
-            !path.starts_with(&state.index_dir)
-                && (is_ignore_rules_file(root, path)
-                    || path.strip_prefix(root).is_ok_and(|rel| {
-                        stamps.contains_key(&rel.to_string_lossy().replace('\\', "/"))
-                    }))
-        })
-    };
+    let ignore_rules_changed = changes_ignore_rules(state, root, &event.paths);
     if ignore_rules_changed {
         state.ignore_rules_dirty.store(true, Ordering::SeqCst);
         if state.indexing.load(Ordering::SeqCst) {
@@ -5361,6 +5360,22 @@ fn handle_fs_event_with(state: &Arc<ServerState>, root: &Path, event: &Event, de
     }
 }
 
+/// Whether any of `paths` is a rules file the published matcher read, by name
+/// or as a symlink target (see [`handle_fs_event_with`]).
+fn changes_ignore_rules(state: &ServerState, root: &Path, paths: &[PathBuf]) -> bool {
+    if state.no_ignore {
+        return false;
+    }
+    let stamps = state.ignore_source_stamps.read().unwrap();
+    paths.iter().any(|path| {
+        !path.starts_with(&state.index_dir)
+            && (is_ignore_rules_file(root, path)
+                || path.strip_prefix(root).is_ok_and(|rel| {
+                    stamps.contains_key(&rel.to_string_lossy().replace('\\', "/"))
+                }))
+    })
+}
+
 /// Whether `rel_path` is, or is inside, a `.git` directory.
 fn is_git_metadata(rel_path: &str) -> bool {
     rel_path.split('/').any(|component| component == ".git")
@@ -5496,6 +5511,10 @@ fn apply_git_metadata_events(
     state: &Arc<ServerState>,
     pending: impl IntoIterator<Item = (PathBuf, bool)>,
 ) {
+    // The poller owns freshness once it runs: what Git wrote is dropped.
+    if state.refresh.polling.load(Ordering::SeqCst) {
+        return;
+    }
     for (path, introduces_dir) in pending {
         let kind = if introduces_dir {
             EventKind::Create(notify::event::CreateKind::Any)
@@ -6100,6 +6119,11 @@ fn reindex_file(state: &Arc<ServerState>, path: &Path, rel_path: &str, force: bo
     }
 }
 
+/// Whether `stamp` is the one [`retry_failed_reindex`] records.
+fn awaits_reindex_retry(stamp: &ogrep_core::meta::FileStamp) -> bool {
+    stamp.mtime == u64::MAX && stamp.size == u64::MAX
+}
+
 fn retry_failed_reindex(state: &Arc<ServerState>, rel_path: &str, reason: &str) {
     // In-memory stamps override the persisted map during stale comparison.
     // A sentinel therefore records "this path must be read" without rewriting
@@ -6237,9 +6261,13 @@ fn persist_pending_index_changes(state: &Arc<ServerState>) -> bool {
     // cannot race publication. Recheck after acquiring it: another publisher
     // may have drained either source while we waited.
     let _gate = state.snapshot_gate.write().unwrap();
+    // Read under the gate: every generation applied by now is in the overlay
+    // this save publishes.
+    let generation = state.generations.applied();
+    let mut saved = true;
     if state.index.read().unwrap().live.has_pending_changes() {
         let evidence = state.file_evidence.read().unwrap().clone();
-        return stream_merge_stale_changes(
+        saved = stream_merge_stale_changes(
             state,
             &[],
             &[],
@@ -6255,12 +6283,17 @@ fn persist_pending_index_changes(state: &Arc<ServerState>) -> bool {
             },
         );
     }
-    if state.filename_index_ready.load(Ordering::SeqCst)
+    if saved
+        && state.filename_index_ready.load(Ordering::SeqCst)
         && state.filename_index_dirty.load(Ordering::SeqCst)
     {
-        return persist_filename_extra_paths(state, &state.index_dir);
+        saved = persist_filename_extra_paths(state, &state.index_dir);
     }
-    true
+    if saved && let Err(error) = state.generations.record_saved(&state.index_dir, generation) {
+        eprintln!("[trace] warning: could not record saved generation {generation}: {error}");
+        return false;
+    }
+    saved
 }
 
 fn auto_save_loop(state: Arc<ServerState>) {
@@ -6293,7 +6326,9 @@ fn auto_save_loop(state: Arc<ServerState>) {
             && state.filename_index_dirty.load(Ordering::SeqCst);
 
         let elapsed = last_save.elapsed();
+        let generation_unsaved = state.generations.applied() > state.generations.saved();
         if filename_dirty
+            || generation_unsaved
             || dirty >= state.auto_save_mutations
             || (dirty > 0 && elapsed >= AUTO_SAVE_INTERVAL)
         {
@@ -9719,6 +9754,7 @@ mod tests {
             connections: crate::admission::Gate::new(MAX_CONNECTIONS, 0),
             searches: crate::admission::Gate::new(4, MAX_QUEUED_SEARCHES),
             manual_refresh: manual_refresh::Control::default(),
+            generations: generation::Generations::load(index_dir),
             index: RwLock::new(hybrid),
             visibility: RwLock::new(Default::default()),
             hidden_complete: std::sync::atomic::AtomicBool::new(true),

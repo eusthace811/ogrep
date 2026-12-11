@@ -10,7 +10,7 @@ use ogrep_core::reader::IndexReader;
 
 use crate::serve::ServerInfo;
 
-pub fn run(root: &Path, index_path: Option<&Path>) -> Result<()> {
+pub fn run(root: &Path, index_path: Option<&Path>, json: bool) -> Result<()> {
     let root = std::fs::canonicalize(root)?;
     let index_dir = index_path
         .map(|p| p.to_path_buf())
@@ -18,10 +18,19 @@ pub fn run(root: &Path, index_path: Option<&Path>) -> Result<()> {
 
     // Try connecting to a running server. Not one whose address came along
     // with an index copied from another tree: it serves that tree.
-    if let Ok(info) = ServerInfo::load(&index_dir)
-        && crate::search::serves(&info, &index_dir, &root)
-        && let Ok(status) = query_server_status(&info)
-    {
+    let server = ServerInfo::load(&index_dir)
+        .ok()
+        .filter(|info| crate::search::serves(info, &index_dir, &root))
+        .and_then(|info| Some((query_server_status(&info).ok()?, info)));
+    if json {
+        // Generations and readiness come only from a live server.
+        let Some(((_, raw), _)) = server else {
+            anyhow::bail!("no running server for {}", root.display());
+        };
+        println!("{raw}");
+        return Ok(());
+    }
+    if let Some(((status, _), info)) = server {
         println!("Server status for {}", root.display());
         println!("  PID:        {}", info.pid);
         println!("  Port:       {}", info.port);
@@ -47,6 +56,9 @@ pub fn run(root: &Path, index_path: Option<&Path>) -> Result<()> {
             }
         );
         write_refresh_status(&mut std::io::stdout().lock(), &status)?;
+        if let (Some(applied), Some(saved)) = (status.applied_generation, status.saved_generation) {
+            println!("  Generation: {applied} applied, {saved} saved");
+        }
         if status.indexing {
             println!(
                 "  Indexing:   {}/{} files",
@@ -131,6 +143,8 @@ struct StatusResult {
     hidden_complete: Option<bool>,
     /// Why the server cannot open the tree it serves, as after a move.
     root_error: Option<String>,
+    applied_generation: Option<u64>,
+    saved_generation: Option<u64>,
 }
 
 fn coverage_label(complete: bool) -> &'static str {
@@ -207,7 +221,7 @@ fn write_refresh_status(writer: &mut impl Write, status: &StatusResult) -> std::
     Ok(())
 }
 
-fn query_server_status(info: &ServerInfo) -> Result<StatusResult> {
+fn query_server_status(info: &ServerInfo) -> Result<(StatusResult, serde_json::Value)> {
     let mut stream = info.connect(None)?;
     let request = serde_json::json!({
         "jsonrpc": "2.0",
@@ -225,7 +239,7 @@ fn query_server_status(info: &ServerInfo) -> Result<StatusResult> {
         .get("result")
         .ok_or_else(|| anyhow::anyhow!("no result in response"))?;
     let status: StatusResult = serde_json::from_value(result.clone())?;
-    Ok(status)
+    Ok((status, result.clone()))
 }
 
 fn format_timestamp(ts: u64) -> String {

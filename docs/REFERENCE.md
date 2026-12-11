@@ -355,6 +355,23 @@ concurrent writes may or may not be included, since this is not an atomic
 filesystem snapshot. For a single search of the current files, `--no-index`
 scans directly instead.
 
+A program that knows which files it changed can name them, and the server
+reads only those:
+
+```bash
+ogrep refresh . --paths-from changed.txt --generation 412 --save --json
+ogrep status . --json              # includes applied_generation and saved_generation
+```
+
+`--paths-from` reads root-relative paths, one per line. Each can be added,
+changed or deleted. `--generation` numbers the change. The command exits 0
+only after the server has applied every path and acknowledged that generation.
+`--save` also waits for the index to be written to disk. `--evict-from` names
+paths whose cached contents the server drops. Long lists are sent in batches,
+and the generation is sent with the last batch only. The
+[protocol](RPC.md#refresh-named-paths-by-generation) describes the request and
+reply.
+
 ### Search
 
 ```bash

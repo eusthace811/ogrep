@@ -1039,6 +1039,23 @@ enum Command {
         /// Total client wait in seconds; timed-out server work may continue.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
         timeout_secs: u64,
+
+        /// Read only the root-relative paths listed in FILE, one per line,
+        /// instead of the whole tree. Each may be added, changed or deleted.
+        #[arg(long, value_name = "FILE")]
+        paths_from: Option<PathBuf>,
+
+        /// Publication number these changes complete; the reply echoes it.
+        #[arg(long, value_name = "N")]
+        generation: Option<u64>,
+
+        /// Save the index to disk before replying.
+        #[arg(long)]
+        save: bool,
+
+        /// Drop cached contents of the root-relative paths listed in FILE.
+        #[arg(long, value_name = "FILE")]
+        evict_from: Option<PathBuf>,
     },
 
     /// Count text files in a directory (fast walker, no indexing).
@@ -1965,11 +1982,24 @@ fn run_cli() {
             let (pattern, paths) = cli.split_pattern_and_paths(Some(pattern), paths);
             run_search(&cli, pattern, &paths, &resolved)
         }
-        Some(Command::Status { path }) => status::run(&path, cli.index_path.as_deref()),
-        Some(Command::Refresh { path, timeout_secs }) => refresh::run(
+        Some(Command::Status { path }) => status::run(&path, cli.index_path.as_deref(), cli.json),
+        Some(Command::Refresh {
+            path,
+            timeout_secs,
+            paths_from,
+            generation,
+            save,
+            evict_from,
+        }) => refresh::run(
             &path,
             cli.index_path.as_deref(),
             Duration::from_secs(timeout_secs),
+            &refresh::Request {
+                paths_from,
+                generation,
+                save,
+                evict_from,
+            },
             cli.json,
         ),
         Some(Command::CountFiles { path }) => walkcount::run(&path, cli.hidden, no_ignore),

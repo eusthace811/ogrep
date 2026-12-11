@@ -42,6 +42,23 @@ Incomplete traversal, read failure, publication failure, incomplete coverage or 
 
 A single refresh worker handles at most one active and one pending pass. New callers can share the pending pass, but cannot join one already started. The wait deadline includes initial-build and queue waits. `status.manual_refresh` exposes `running` and `pending`; neither establishes freshness. Refresh bypasses search admission and remains subject to the global connection limit. Rereading and merging the whole eligible tree can be expensive; use it at edit/search boundaries where the completion contract is needed.
 
+### Refresh named paths, by generation
+
+A writer that knows which files it changed, such as ofetch, names them instead of asking for a pass over the whole tree:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"refresh","params":{"root":"/canonical/repository","timeout_ms":30000,"paths":["logs/a.jsonl","logs/b.jsonl"],"generation":412,"save":true,"evict":["logs/purged.jsonl"]}}
+```
+
+- `paths` lists root-relative paths, each added, changed or deleted. The server reads only these, through the same path as a watcher event, and rereads each even when its size and modification time are unchanged. It does not read any other file. An empty list is valid. A path that is absolute, empty, or has a `.` or `..` segment returns `-32602`. When a listed path is an ignore file, or is or was a directory, the server runs the full pass instead, before it replies. A listed path that exists but cannot be read returns `-32003`. Paths apply in every watch mode, including `--no-watch` and polling.
+- `generation` is the writer's publication number, an unsigned 64-bit integer. It is applied after the paths are in the index. Without `paths`, the full pass applies it.
+- `save: true` publishes the index to disk before the reply.
+- `evict` drops the cached contents of these root-relative paths. Purge uses it.
+
+The reply adds `generation` (this request's, or `null`), `applied_generation`, and `saved_generation` to the receipt. `applied_generation` is the highest generation in the in-memory index. It never decreases, so a replayed older generation is applied again but does not lower it. `saved_generation` is the highest generation whose index was published to disk. It is stored in `generation.json` in the index directory and survives a restart, after which `applied_generation` starts from it. Auto-save also advances it. `status` reports both numbers. After a restart, the writer sends `refresh` again for every generation after `saved_generation`. Each request is idempotent.
+
+`saved_generation` is safe against a crashed or killed server. It is not safe against power loss, because the index files are not synced to disk.
+
 ## First spans only
 
 `detail` (default true) asks for each match row's `spans` and `columns`. With it, `all_spans: false` (default true) asks for each row's first span only (multiline and `replace` rows keep theirs) and no `columns`: a reshaping client (`--rank`, `--scope`) places and ranks lines by their first match and prints no columns, so the rest only enlarges the reply. It does not apply with `only_matching` (one row per match) or `stats` (match totals), which keep every span and column. Older servers ignore it and send every span with its column; clients must accept either.

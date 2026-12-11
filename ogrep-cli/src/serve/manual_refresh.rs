@@ -155,11 +155,56 @@ struct Params {
     /// Bind discovery to a repository; a stale port must not acknowledge a
     /// different server's tree. Callers supply the canonical absolute path.
     root: Option<PathBuf>,
+    /// Root-relative paths that were added, changed or deleted. Only these are
+    /// read; absent means a pass over the whole tree.
+    paths: Option<Vec<String>>,
+    /// The writer's publication number that these paths complete.
+    generation: Option<u64>,
+    /// Publish the index to disk before replying, so `saved_generation`
+    /// reaches this generation.
+    #[serde(default)]
+    save: bool,
+    /// Root-relative paths whose bytes must leave every in-memory cache.
+    #[serde(default)]
+    evict: Vec<String>,
 }
 
 fn default_timeout() -> u64 {
     30_000
 }
+
+/// A path from the request, checked to stay inside the root.
+struct RequestPath {
+    relative: String,
+    absolute: PathBuf,
+}
+
+fn parse_paths(root: &Path, paths: Vec<String>) -> std::result::Result<Vec<RequestPath>, String> {
+    paths
+        .into_iter()
+        .map(|relative| {
+            // Segments as written, since `components` drops a `.` silently.
+            let inside = relative
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+                && Path::new(&relative)
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)));
+            if !inside {
+                return Err(format!(
+                    "refresh path {relative:?} must be relative to the root, without . or .. components"
+                ));
+            }
+            let absolute = root.join(&relative);
+            Ok(RequestPath {
+                relative: relative.replace('\\', "/"),
+                absolute,
+            })
+        })
+        .collect()
+}
+
+type Failure = (i32, String);
 
 pub(super) fn handle(
     id: Option<serde_json::Value>,
@@ -170,6 +215,10 @@ pub(super) fn handle(
         Params {
             timeout_ms: default_timeout(),
             root: None,
+            paths: None,
+            generation: None,
+            save: false,
+            evict: Vec::new(),
         }
     } else if !params.is_object() {
         return json_rpc_error(id, -32602, "refresh params must be an object");
@@ -185,28 +234,171 @@ pub(super) fn handle(
     if params.root.as_ref().is_some_and(|root| root != &state.root) {
         return json_rpc_error(id, -32602, "refresh root does not match this server");
     }
+    let paths = match params
+        .paths
+        .map(|paths| parse_paths(&state.root, paths))
+        .transpose()
+    {
+        Ok(paths) => paths,
+        Err(error) => return json_rpc_error(id, -32602, &error),
+    };
+    let evict = match parse_paths(&state.root, params.evict) {
+        Ok(evict) => evict,
+        Err(error) => return json_rpc_error(id, -32602, &error),
+    };
     let deadline = Instant::now() + Duration::from_millis(params.timeout_ms);
+    let receipt = match &paths {
+        None => wait_for_full_pass(state, deadline),
+        Some(paths) => apply_paths(state, paths, deadline),
+    }
+    .and_then(|receipt| {
+        evict_cached(state, &evict);
+        if let Some(generation) = params.generation {
+            state.generations.apply(generation);
+        }
+        if params.save {
+            let _refresh = state.stale_refresh_lock.lock().unwrap();
+            if !persist_pending_index_changes(state) {
+                return Err((
+                    INCOMPLETE,
+                    "refresh applied but the save failed; see server logs and retry".into(),
+                ));
+            }
+        }
+        Ok(receipt)
+    });
+    match receipt {
+        Ok(receipt) => {
+            let mut result = serde_json::to_value(receipt).unwrap();
+            result["generation"] = params.generation.into();
+            result["applied_generation"] = state.generations.applied().into();
+            result["saved_generation"] = state.generations.saved().into();
+            json_rpc_result(id, result)
+        }
+        Err((code, message)) => json_rpc_error(id, code, &message),
+    }
+}
+
+fn wait_for_full_pass(
+    state: &Arc<ServerState>,
+    deadline: Instant,
+) -> std::result::Result<Receipt, Failure> {
     let job = Control::enqueue(state);
     let mut result = job.result.lock().unwrap();
     loop {
         if Instant::now() >= deadline {
-            return json_rpc_error(
-                id,
-                TIMEOUT,
-                "refresh wait timed out; the pass may still complete; retry before relying on indexed freshness",
-            );
+            return Err(timed_out());
         }
         if let Some(result) = result.as_ref() {
-            return match result {
-                Ok(receipt) => json_rpc_result(id, serde_json::to_value(receipt).unwrap()),
-                Err(error) => json_rpc_error(id, INCOMPLETE, error),
-            };
+            return result.clone().map_err(|error| (INCOMPLETE, error));
         }
         result = job
             .finished
             .wait_timeout(result, deadline.saturating_duration_since(Instant::now()))
             .unwrap()
             .0;
+    }
+}
+
+fn timed_out() -> Failure {
+    (
+        TIMEOUT,
+        "refresh wait timed out; the pass may still complete; retry before relying on indexed freshness".into(),
+    )
+}
+
+/// Read only `paths`, through the watcher's event path.
+///
+/// Falls back to a full pass when a path changes ignore rules or is, or was, a
+/// directory: the event path settles those on a background thread, and the
+/// reply must not precede the work.
+fn apply_paths(
+    state: &Arc<ServerState>,
+    paths: &[RequestPath],
+    deadline: Instant,
+) -> std::result::Result<Receipt, Failure> {
+    let started = Instant::now();
+    // Events during the initial build or before the first ignore matcher are
+    // deferred or dropped. Holding the refresh lock keeps a reload from
+    // starting another build while the paths are applied.
+    let refresh = loop {
+        while state.indexing.load(Ordering::SeqCst)
+            || state.gitignore_pending.load(Ordering::SeqCst)
+        {
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let refresh = state.stale_refresh_lock.lock().unwrap();
+        if !state.indexing.load(Ordering::SeqCst) && !state.gitignore_pending.load(Ordering::SeqCst)
+        {
+            break refresh;
+        }
+    };
+    let root = &state.root;
+    let absolute: Vec<PathBuf> = paths.iter().map(|path| path.absolute.clone()).collect();
+    let needs_full_pass = changes_ignore_rules(state, root, &absolute)
+        || paths.iter().any(|path| {
+            is_real_dir(&path.absolute)
+                || (!path.absolute.exists() && has_indexed_descendant(state, &path.relative))
+        });
+    if needs_full_pass {
+        drop(refresh);
+        return wait_for_full_pass(state, deadline);
+    }
+    for path in &absolute {
+        let event = Event {
+            kind: EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Any,
+            )),
+            paths: vec![path.clone()],
+            attrs: Default::default(),
+        };
+        handle_fs_event_with(state, root, &event, false);
+    }
+    drop(refresh);
+    // The event path keeps what it could not read, or retries it later; a
+    // receipt must do neither.
+    let unreadable = state.unreadable.read().unwrap();
+    let evidence = state.file_evidence.read().unwrap();
+    if let Some(path) = paths.iter().find(|path| {
+        unreadable.contains_key(&path.relative)
+            || evidence
+                .stamp(&path.relative)
+                .is_some_and(awaits_reindex_retry)
+            || std::fs::metadata(&path.absolute).is_err_and(|error| !proves_ineligible(&error))
+    }) {
+        return Err((
+            INCOMPLETE,
+            format!(
+                "refresh incomplete: could not read {:?}; see server logs and retry",
+                path.relative
+            ),
+        ));
+    }
+    Ok(Receipt {
+        status: "refreshed",
+        root: root.to_string_lossy().into_owned(),
+        elapsed_ms: started.elapsed().as_millis(),
+        num_files: state.index.read().unwrap().num_files(),
+    })
+}
+
+/// Purge support: drop cached bytes of `paths` whether or not they are still
+/// indexed.
+fn evict_cached(state: &ServerState, paths: &[RequestPath]) {
+    if paths.is_empty() {
+        return;
+    }
+    // Cache invalidation requires the index write lock; see
+    // `invalidate_cached_paths_locked`.
+    #[allow(clippy::readonly_write_lock)]
+    let _index = state.index.write().unwrap();
+    invalidate_cached_paths_locked(state, paths.iter().map(|path| path.relative.as_str()));
+    let mut recent = state.recent_reindexes.lock().unwrap();
+    for path in paths {
+        recent.pop(&path.relative);
     }
 }
 
@@ -470,6 +662,166 @@ mod tests {
             state.manual_refresh.status(),
             serde_json::json!({"running": false, "pending": false})
         );
+    }
+
+    fn refresh_with(state: &Arc<ServerState>, params: serde_json::Value) -> serde_json::Value {
+        let value: serde_json::Value = serde_json::from_str(&handle(None, &params, state)).unwrap();
+        assert_eq!(value["result"]["status"], "refreshed", "{value}");
+        value["result"].clone()
+    }
+
+    fn status(state: &Arc<ServerState>) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&handle_status(None, state)).unwrap()["result"]
+            .clone()
+    }
+
+    /// Replace `path` through a new inode with bytes of the same length and
+    /// the old mtime, so no size or time evidence tells the versions apart.
+    fn replace_same_size(path: &Path, contents: &str) {
+        let old = std::fs::metadata(path).unwrap();
+        assert_eq!(old.len(), contents.len() as u64);
+        let staged = path.with_extension("staged");
+        std::fs::write(&staged, contents).unwrap();
+        File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old.modified().unwrap()))
+            .unwrap();
+        std::fs::rename(&staged, path).unwrap();
+    }
+
+    #[test]
+    fn paths_refresh_applies_listed_changes_and_reads_nothing_else() {
+        for mode in ["disabled", "native", "poll"] {
+            let (tmp, mut state) = fixture();
+            let unique = Arc::get_mut(&mut state).unwrap();
+            unique.watch_enabled = mode != "disabled";
+            unique.refresh = RefreshControl::new(
+                if mode == "poll" {
+                    WatchMode::Poll
+                } else {
+                    WatchMode::Auto
+                },
+                Duration::from_secs(120),
+                8192,
+            );
+            let root = tmp.path();
+            std::fs::write(root.join("changed.rs"), "changed_aaa\n").unwrap();
+            std::fs::write(root.join("deleted.rs"), "deleted_marker\n").unwrap();
+            std::fs::write(root.join("other.rs"), "other_old\n").unwrap();
+            refresh(&state);
+            replace_same_size(&root.join("changed.rs"), "changed_bbb\n");
+            std::fs::remove_file(root.join("deleted.rs")).unwrap();
+            std::fs::write(root.join("added.rs"), "added_marker\n").unwrap();
+            // Changed on disk but not listed: a paths refresh must not see it.
+            std::fs::write(root.join("other.rs"), "other_new\n").unwrap();
+
+            let result = refresh_with(
+                &state,
+                serde_json::json!({
+                    "paths": ["added.rs", "changed.rs", "deleted.rs"],
+                    "generation": 7,
+                }),
+            );
+            assert_eq!(result["generation"], 7, "{mode}");
+            assert_eq!(result["applied_generation"], 7, "{mode}");
+            assert_eq!(result["saved_generation"], 0, "{mode}");
+            hit(&state, "added_marker", 1);
+            hit(&state, "changed_bbb", 1);
+            hit(&state, "changed_aaa", 0);
+            hit(&state, "deleted_marker", 0);
+            // Search confirms candidates on disk, so the index's view shows as
+            // the new bytes not being found at all.
+            hit(&state, "other_new", 0);
+            let status = status(&state);
+            assert_eq!(status["applied_generation"], 7, "{mode}");
+            assert_eq!(status["saved_generation"], 0, "{mode}");
+        }
+    }
+
+    #[test]
+    fn generations_never_move_backwards_and_an_empty_list_still_applies_one() {
+        let (_tmp, state) = fixture();
+        refresh(&state);
+        let result = refresh_with(&state, serde_json::json!({"paths": [], "generation": 9}));
+        assert_eq!(result["applied_generation"], 9);
+        // A replay of an older generation is applied but does not rewind.
+        let result = refresh_with(&state, serde_json::json!({"paths": [], "generation": 4}));
+        assert_eq!(result["generation"], 4);
+        assert_eq!(result["applied_generation"], 9);
+        // A full pass also acknowledges a generation.
+        let result = refresh_with(&state, serde_json::json!({"generation": 10}));
+        assert_eq!(result["applied_generation"], 10);
+    }
+
+    #[test]
+    fn save_records_the_generation_and_a_restarted_server_reports_it() {
+        let (tmp, state) = fixture();
+        let root = tmp.path();
+        refresh(&state);
+        std::fs::write(root.join("saved.rs"), "saved_marker\n").unwrap();
+        let result = refresh_with(
+            &state,
+            serde_json::json!({"paths": ["saved.rs"], "generation": 3, "save": true}),
+        );
+        assert_eq!(result["saved_generation"], 3);
+        std::fs::write(root.join("unsaved.rs"), "unsaved_marker\n").unwrap();
+        let result = refresh_with(
+            &state,
+            serde_json::json!({"paths": ["unsaved.rs"], "generation": 4}),
+        );
+        assert_eq!(result["applied_generation"], 4);
+        assert_eq!(result["saved_generation"], 3);
+        drop(state);
+
+        let restarted = super::super::tests::test_server_state(root, &root.join(".ogrep"));
+        let status = status(&restarted);
+        assert_eq!(status["saved_generation"], 3);
+        assert_eq!(status["applied_generation"], 3);
+    }
+
+    #[test]
+    fn evict_drops_cached_contents() {
+        let (tmp, state) = fixture();
+        std::fs::write(tmp.path().join("secret.rs"), "secret_marker\n").unwrap();
+        refresh(&state);
+        hit(&state, "secret_marker", 1);
+        assert_eq!(status(&state)["cache_size"], 1);
+        refresh_with(
+            &state,
+            serde_json::json!({"paths": [], "evict": ["secret.rs"]}),
+        );
+        assert_eq!(status(&state)["cache_size"], 0);
+    }
+
+    #[test]
+    fn a_listed_ignore_file_runs_a_full_pass_before_the_reply() {
+        let (tmp, state) = fixture();
+        let root = tmp.path();
+        std::fs::write(root.join("hidden_by_rule.rs"), "rule_marker\n").unwrap();
+        refresh(&state);
+        std::fs::write(root.join(".ignore"), "hidden_by_rule.rs\n").unwrap();
+        refresh_with(&state, serde_json::json!({"paths": [".ignore"]}));
+        hit(&state, "rule_marker", 0);
+    }
+
+    #[test]
+    fn paths_outside_the_root_are_rejected() {
+        let (_tmp, state) = fixture();
+        for params in [
+            serde_json::json!({"paths": ["../escape.rs"]}),
+            serde_json::json!({"paths": ["/etc/passwd"]}),
+            serde_json::json!({"paths": ["a/./b.rs"]}),
+            serde_json::json!({"paths": [""]}),
+            serde_json::json!({"evict": ["../escape.rs"]}),
+            serde_json::json!({"generation": -1}),
+            serde_json::json!({"save": "yes"}),
+        ] {
+            let value: serde_json::Value =
+                serde_json::from_str(&handle(None, &params, &state)).unwrap();
+            assert_eq!(value["error"]["code"], -32602, "{params}: {value}");
+        }
     }
 
     #[test]
